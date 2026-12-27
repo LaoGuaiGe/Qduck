@@ -1,0 +1,100 @@
+{
+  "accepted_in_simulation": true,
+  "roles": {
+    "PARENT": {
+      "file": "QDuck-V2-Getup-General.onnx",
+      "sha256": "f11b805764637915bcb3458f79698abc0887d6adf9573bf53ed086b06900832a"
+    },
+    "STAY": {
+      "file": "QDuck-V2-Stand.onnx",
+      "sha256": "0d35e8c8d55e7119544a508a2d0f9c75ece397a6963a7cdead84299571827305"
+    },
+    "WALK": {
+      "file": "QDuck-V2-Prefall-Walk.onnx",
+      "sha256": "f7b7895b84f41a533feca69063488fc8d4f7229821047d4dcb6c2b5aa9c970bb"
+    },
+    "expert": {
+      "file": "QDuck-V2-Getup-RearBrake.onnx",
+      "sha256": "d41d94d18aeb1c50d13f3da931288f6c7df8b0338c47a96d3639c93a52f06fe9"
+    },
+    "base_rear": {
+      "file": "QDuck-V2-Getup-Rear.onnx",
+      "sha256": "0138a19c0f4b8e2a253db5ddd816639db6a371c363b0d03beada50be83eb7e45"
+    },
+    "rule": {
+      "file": "landing-rule.json",
+      "sha256": "99e730af471a673493e699ea3d5314060f9ddc92dab36631970898ec732ba387"
+    },
+    "ready": {
+      "file": "front-handoff.json",
+      "sha256": "5a935a059d2894c665a3c7740399ccf5930de7d3c77d45813725c353cfa030a3"
+    }
+  },
+  "control_hz": 50,
+  "physics_hz": 200,
+  "tilt_deg": 15,
+  "continuous_upright_s": 1.0,
+  "new_target_filter": 0.55,
+  "phase_change_resets_previous_actions": true,
+  "routing": "Only the projected gravity at existing HOLD and GETUP transitions. Rear at HOLD if normalized gx<-.55. Rolled at GETUP if abs(gy)>.72. Select expert for that GETUP episode; reset on the next HOLD.",
+  "standing": "zero-command after automatic recovery",
+  "ordinary_input": 61,
+  "action_count": 14,
+  "hardware_tested": false,
+  "braking_rule": {
+    "coefficient": 0.04,
+    "conditions": [
+      {
+        "feature": "fall_roll_rate",
+        "side": "gt",
+        "threshold": 0.5
+      },
+      {
+        "feature": "capture_pitch_rate",
+        "side": "gt",
+        "threshold": -2.0
+      }
+    ],
+    "passes": [
+      123,
+      82,
+      5
+    ],
+    "base_passes": [
+      117,
+      78,
+      5
+    ],
+    "branch_counts": [
+      69,
+      47,
+      2
+    ],
+    "mean_travel_m": [
+      0.08999761761192025,
+      0.0869219343488415,
+      0.13411797471344472
+    ],
+    "training_cases": 144,
+    "development_cases": 96
+  },
+  "capture_decision": "Evaluate the selected conditions once at the first normalized -gz >= 0.80 during each GETUP. For a routed rear roll, use the rear brake expert when the decision is true, otherwise the rear expert. The ordinary actor continues for all other falls.",
+  "front_handoff": {
+    "limit": 0.07,
+    "span": 8,
+    "training_success": 44,
+    "development_success": 44,
+    "training_size": 48,
+    "development_size": 48,
+    "training_seed_start": 657401,
+    "development_seed_start": 671601,
+    "known_failure": 631223,
+    "rank": [
+      -1,
+      44,
+      44,
+      0.07
+    ]
+  },
+  "handoff_order": "On every 50 Hz tick, permit GETUP to STAND only when the existing 50 upright frames hold and the policy's getup_handoff_ready from the last completed tick is true. Then call step(observation,phase). Reset once at episode start."
+}

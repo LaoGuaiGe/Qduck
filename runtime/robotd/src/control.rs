@@ -6,7 +6,9 @@
 use duck_control::model::{DEFAULT_POSITION, JOINT_SIGN, NUM_JOINTS};
 use duck_control::obs::{ACTION_LEN, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError};
-use duck_control::domi_walk::{self, MotionDriver};
+use duck_control::domi_walk;
+use duck_control::domi_flow::DomiDriver;
+use duck_control::domi_recovery::Phase as DomiPhase;
 
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
@@ -121,7 +123,7 @@ pub struct Controller {
     xgo_command: (Command, f64),
     xgo_revision: Option<u64>,
     policy: Option<Policy>,
-    domi_walk: Option<MotionDriver>,
+    domi_walk: Option<DomiDriver>,
     tuning: Tuning,
     skills: SkillTuning,
     /// Raw previous policy output, which the observation feeds back. Raw, not scaled: the
@@ -149,11 +151,11 @@ impl Controller {
         Self::with_policy(Some(policy), None, tuning, skills)
     }
 
-    pub fn new_domi_walk(policy: MotionDriver, tuning: Tuning) -> Self {
+    pub fn new_domi_walk(policy: DomiDriver, tuning: Tuning) -> Self {
         Self::with_policy(None, Some(policy), tuning, SkillTuning::default())
     }
 
-    fn with_policy(policy: Option<Policy>, domi_walk: Option<MotionDriver>, tuning: Tuning, skills: SkillTuning) -> Self {
+    fn with_policy(policy: Option<Policy>, domi_walk: Option<DomiDriver>, tuning: Tuning, skills: SkillTuning) -> Self {
         Self {
             xgo: crate::xgo::Flow::default(),
             head_ground: Default::default(),
@@ -183,7 +185,7 @@ impl Controller {
         self.last_action = [0.0; ACTION_LEN];
         self.previous = None;
         if let Some(driver) = self.domi_walk.as_mut() {
-            driver.reset([0.0; ACTION_LEN], None);
+            driver.reset();
         }
     }
 
@@ -211,7 +213,10 @@ impl Controller {
         self.head_ground.reset();
     }
 
-    pub fn xgo_recovering(&self) -> bool { self.xgo.phase != crate::xgo::Phase::Walk }
+    pub fn xgo_recovering(&self) -> bool {
+        self.domi_walk.as_ref().map_or_else(
+            || self.xgo.phase != crate::xgo::Phase::Walk, DomiDriver::recovering)
+    }
 
     pub fn can_low_battery_sit(&self, xgo_profile: bool) -> bool {
         self.policy.as_ref().is_some_and(|policy| {
@@ -268,10 +273,20 @@ impl Controller {
             if !twist.iter().all(|value| value.is_finite()) {
                 return Err(PolicyError::Inference("invalid DoMi hardware request".into()));
             }
+            let previous_phase = driver.phase();
             let frame = driver.step(domi_walk::observe(sensors), domi_walk::bounded_request(twist))?;
             let targets = domi_walk::targets(&frame.filtered);
-            let standing = frame.expert == "stand";
-            let label = if standing { "stand" } else { "xgo_walk" };
+            let label = match driver.phase() {
+                DomiPhase::Hold => "xgo_default_pose",
+                DomiPhase::Getup => "xgo_getup",
+                DomiPhase::Stand => "stand",
+                DomiPhase::Detect if frame.expert == "stand" => "stand",
+                DomiPhase::Detect => "xgo_walk",
+            };
+            if previous_phase != driver.phase() {
+                tracing::info!(phase = ?driver.phase(), expert = frame.expert, "DoMi recovery transition");
+            }
+            let standing = label == "stand";
             duck_control::io_trace::inference(Some(&frame.policy_observation), &frame.raw,
                 sensors, &targets, frame.expert, false);
             return Ok((Step { targets, label, gain: self.tuning.gain, busy: !standing }, 0.0));

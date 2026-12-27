@@ -71,9 +71,22 @@ def models_loaded(candidate):
     pid = mainpid()
     result = checked("journalctl", "--boot", "--no-pager", "--lines=150", "--output=cat",
                      f"_SYSTEMD_UNIT={FORMAL_UNIT}", f"_PID={pid}", capture_output=True, text=True)
-    paths = (str(candidate / "policies"), "line-5879.onnx", "robust-5500.onnx", "stand.onnx")
-    return any("DoMi walk policies loaded" in entry and all(path in entry for path in paths)
-               for entry in result.stdout.splitlines())
+    entries = result.stdout.splitlines()
+    policies = candidate / "policies"
+    walk = (str(policies), "line-5879.onnx", "robust-5500.onnx", "stand.onnx")
+    if not any("DoMi walk policies loaded" in entry and all(path in entry for path in walk)
+               for entry in entries):
+        return False
+
+    recovery = policies / "recovery"
+    if not recovery.exists():
+        return True
+    directory_fields = {f"directory={recovery}", f'directory="{recovery}"'}
+    return recovery.is_dir() and any(
+        "DoMi recovery policies loaded" in entry
+        and directory_fields.intersection(re.sub(r"\x1b\[[0-9;]*m", "", entry).split())
+        for entry in entries
+    )
 
 
 def wait_for_off(target, require_imu):

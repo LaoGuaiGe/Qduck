@@ -1,0 +1,17 @@
+{
+  "limit": 0.07,
+  "span": 8,
+  "training_success": 44,
+  "development_success": 44,
+  "training_size": 48,
+  "development_size": 48,
+  "training_seed_start": 657401,
+  "development_seed_start": 671601,
+  "known_failure": 631223,
+  "rank": [
+    -1,
+    44,
+    44,
+    0.07
+  ]
+}

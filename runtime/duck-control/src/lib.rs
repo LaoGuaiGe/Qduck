@@ -17,6 +17,8 @@ pub mod model;
 pub mod obs;
 pub mod policy;
 pub mod domi_walk;
+pub mod domi_recovery;
+pub mod domi_flow;
 pub mod protection;
 pub mod safety;
 

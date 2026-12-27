@@ -1,0 +1,37 @@
+{
+  "coefficient": 0.04,
+  "conditions": [
+    {
+      "feature": "fall_roll_rate",
+      "side": "gt",
+      "threshold": 0.5
+    },
+    {
+      "feature": "capture_pitch_rate",
+      "side": "gt",
+      "threshold": -2.0
+    }
+  ],
+  "passes": [
+    123,
+    82,
+    5
+  ],
+  "base_passes": [
+    117,
+    78,
+    5
+  ],
+  "branch_counts": [
+    69,
+    47,
+    2
+  ],
+  "mean_travel_m": [
+    0.08999761761192025,
+    0.0869219343488415,
+    0.13411797471344472
+  ],
+  "training_cases": 144,
+  "development_cases": 96
+}

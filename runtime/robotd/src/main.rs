@@ -1351,10 +1351,12 @@ fn build_controller(
             legs_lowpass: policy_cfg.legs_lowpass,
         };
         if let Some(path) = &state.domi_walk {
-            return match duck_control::domi_walk::MotionDriver::load(path) {
+            return match duck_control::domi_flow::DomiDriver::load(path) {
                 Ok(driver) => {
                     tracing::warn!(directory = %path.display(), line = "line-5879.onnx",
                         robust = "robust-5500.onnx", stand = "stand.onnx", "DoMi walk policies loaded");
+                    tracing::info!(directory = %path.join("recovery").display(),
+                        "DoMi recovery policies loaded");
                     Some(Controller::new_domi_walk(driver, tuning))
                 }
                 Err(error) => {
