@@ -1782,8 +1782,6 @@ async fn control_loop<T: RobotIo>(
                 Some(read_fault.unwrap_or_else(|| format!("{fault_scope}:feedback")))
             } else if !safety.imu_ready() || !safety.imu_fresh() {
                 Some(format!("{fault_scope}:imu"))
-            } else if domi_walk && safety.fallen() {
-                Some(format!("{fault_scope}:fall"))
             } else if !unattended && snapshot.twist_age > Duration::from_millis(500) {
                 Some(format!("{fault_scope}:command:{}", snapshot.twist_age.as_millis()))
             } else if deadline_guard && elapsed >= period {
