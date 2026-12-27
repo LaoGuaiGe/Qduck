@@ -677,8 +677,12 @@ def make_handler(gateway, intercom=None, https_port=0, https_host=None, conversa
             self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError):
+                # The client left while receiving the reply; any control request already ran.
+                self.close_connection = True
 
         def do_GET(self):
             route = urlsplit(self.path).path
