@@ -5,12 +5,15 @@ struct PowerState {
     gains:[[u8;2];NUM_JOINTS], writes:Vec<(u8,u8,Vec<u8>)>, unsafe_enable:bool,
     reject_position:Option<u8>, bad_goal:Option<u8>, bad_gain:Option<u8>, stuck_torque:Option<u8>,
     moving:Option<u8>, position_reads:[usize;NUM_JOINTS],
+    single_turn:bool, bad_mode:Option<u8>, bad_limits:Option<u8>,
+    reset_feedback:Option<(u8,u16)>,
 }
 impl PowerState {
     fn boot()->Self {
         Self {counts:CAL_ZERO, goals:[0;NUM_JOINTS],torque:[0;NUM_JOINTS],gains:[[32,40];NUM_JOINTS],
             writes:Vec::new(),unsafe_enable:false,reject_position:None,bad_goal:None,bad_gain:None,
-            stuck_torque:None,moving:None,position_reads:[0;NUM_JOINTS]}
+            stuck_torque:None,moving:None,position_reads:[0;NUM_JOINTS],
+            single_turn:false,bad_mode:None,bad_limits:None,reset_feedback:None}
     }
 }
 struct PowerEmulator {
@@ -41,9 +44,13 @@ fn power_emulator(initial:PowerState)->(ScsIo,PowerEmulator,CalibrationFile) {
             let Some(slot)=JOINT_IDS.iter().position(|&v|v==id) else {panic!("unexpected broadcast in arm/off test")};
             let mut s=shared.lock().unwrap();
             if instruction==0x0a {
-                assert_eq!(id,32);assert_eq!(s.torque[slot],0);
+                assert!(id==32 || s.single_turn);
+                assert_eq!(s.torque[slot],0);
                 s.writes.push((id,0x0a,Vec::new()));
-                s.counts[slot]=(signed_position(s.counts[slot]).rem_euclid(4096))as u16;
+                s.counts[slot]=match s.reset_feedback {
+                    Some((reset_id, feedback)) if id==reset_id => feedback,
+                    _ => signed_position(s.counts[slot]).rem_euclid(4096) as u16,
+                };
                 let reply=frame(id,0,&[]);drop(s);
                 master.write_all(&reply).unwrap();continue;
             }
@@ -51,7 +58,12 @@ fn power_emulator(initial:PowerState)->(ScsIo,PowerEmulator,CalibrationFile) {
             if instruction==3 {
                 let data=&tail[2..tail.len()-1]; s.writes.push((id,address,data.to_vec()));
                 match address {
-                    GOAL=>{s.goals[slot]=if id==32 {u16le(data).min(4096)} else {u16le(data)};s.torque[slot]=1;}, // Actual observed firmware behavior.
+                    GOAL=>{
+                        let goal=u16le(data);
+                        s.goals[slot]=if s.single_turn {goal.min(4095)}
+                            else if id==32 {goal.min(4096)} else {goal};
+                        s.torque[slot]=1;
+                    },
                     GAIN=>s.gains[slot]=[data[0],data[1]],
                     TORQUE=>{
                         if data[0]==1 && s.goals[slot]!=s.counts[slot] {s.unsafe_enable=true;}
@@ -77,8 +89,8 @@ fn power_emulator(initial:PowerState)->(ScsIo,PowerEmulator,CalibrationFile) {
                 GOAL=>if s.bad_goal==Some(id){vec![0,0]}else{s.goals[slot].to_le_bytes().to_vec()},
                 GAIN=>if s.bad_gain==Some(id){vec![32,40]}else{s.gains[slot].to_vec()},
                 TORQUE=>vec![s.torque[slot]],
-                33=>vec![4],
-                9=>vec![0,0,255,15],
+                33=>vec![if s.bad_mode==Some(id) {2} else {4}],
+                9=>if s.bad_limits==Some(id) {vec![10,0,255,15]} else {vec![0,0,255,15]},
                 _=>panic!("unexpected read address"),
             };
             assert_eq!(data.len(),n);
@@ -334,6 +346,7 @@ fn xgo_power_single_turn_head_yaw_does_not_reset_any_servo() {
 
 fn m2_home_fixture(id23: u16, head_yaw: u16) -> (ScsIo, PowerEmulator, CalibrationFile) {
     let mut state = PowerState::boot();
+    state.single_turn = true;
     state.counts[3] = id23;
     state.counts[7] = head_yaw;
     let (mut io, emulator, file) = power_emulator(state);
@@ -347,6 +360,7 @@ fn m2_home_fixture(id23: u16, head_yaw: u16) -> (ScsIo, PowerEmulator, Calibrati
 fn m2_home_refuses_long_or_half_turn_before_any_motion_write() {
     for (raw, distance) in [(99, 3545), (1596, 2048)] {
         let (mut io, em, _file) = m2_home_fixture(raw, CAL_ZERO[7] + 4096);
+        em.state.lock().unwrap().counts[0] += 4096;
         let error = io.set_torque_profile(true, true).unwrap_err().to_string();
         assert!(error.contains(&format!(
             "ID 23: current {raw}, target 3644, distance {distance} counts"
@@ -371,18 +385,19 @@ fn m2_home_accepts_just_under_half_a_turn() {
 
 #[test]
 fn m2_armed_turn_boundary_cuts_torque_before_accepting_new_offset() {
-    for (start, end, old_offset) in [(4095, 4096, 0), (4096, 4095, 4096)] {
-        // Keep HOME near the initial position on either side of this count boundary.
+    for (start, end) in [(4095, 4096), (0, -1)] {
+        // Arm in the valid single-turn interval before testing either boundary.
         let (mut io, em, _file) = m2_home_fixture(start, CAL_ZERO[7]);
-        if start == 4096 {
+        if start == 0 {
             io.cal_zero[3] = 452;
         }
+        let old_offset = 0;
         io.set_torque_profile(true, true).unwrap();
         io.read().unwrap();
         assert_eq!(io.turn_offsets[3], old_offset);
         {
             let mut state = em.state.lock().unwrap();
-            state.counts[3] = end;
+            state.counts[3] = position_word(end).unwrap();
             state.writes.clear();
         }
         let error = io.read().unwrap_err().to_string();
@@ -418,4 +433,87 @@ fn m2_repeated_home_checks_same_turn_counts_and_cli_cuts_torque() {
     assert_eq!(state.torque, [0; NUM_JOINTS]);
     assert_eq!(state.writes.len(), NUM_JOINTS);
     assert!(state.writes.iter().all(|write| write.1 == TORQUE && write.2 == [0]));
+}
+
+#[test]
+fn m2_extra_turn_is_reset_before_writing_measured_single_turn_goal() {
+    for current in [-368, 4096 + 3728] {
+        let (mut io, em, _file) = m2_home_fixture(position_word(current).unwrap(), CAL_ZERO[7]);
+        io.set_torque_profile(true, true).unwrap();
+        let state = em.state.lock().unwrap();
+        assert_eq!(state.counts[3], 3728);
+        assert_eq!(state.goals[3], 3728);
+        assert_eq!(state.torque, [1; NUM_JOINTS]);
+        assert_eq!(io.turn_offsets[3], 0);
+        assert!(!state.unsafe_enable);
+        let reset = state.writes.iter().position(|write| write.1 == 0x0a).unwrap();
+        assert_eq!(state.writes[reset], (23, 0x0a, Vec::new()));
+        assert_eq!(state.writes.iter().filter(|write| write.1 == 0x0a).count(), 1);
+        assert!(state.writes[..reset].iter().all(|write| write.1 == TORQUE && write.2 == [0]));
+        assert!(state.writes.iter().filter(|write| write.1 == GOAL).all(|write| {
+            (0..4096).contains(&signed_position(u16le(&write.2)))
+        }));
+    }
+}
+
+#[test]
+fn m2_reset_requires_confirmed_torque_off_mode_and_hardware_limits() {
+    for fault in ["torque", "mode", "limits"] {
+        let (mut io, em, _file) = m2_home_fixture(position_word(-368).unwrap(), CAL_ZERO[7]);
+        {
+            let mut state = em.state.lock().unwrap();
+            match fault {
+                "torque" => {
+                    state.torque[3] = 1;
+                    state.stuck_torque = Some(23);
+                }
+                "mode" => state.bad_mode = Some(23),
+                "limits" => state.bad_limits = Some(23),
+                _ => unreachable!(),
+            }
+        }
+        assert!(io.set_torque_profile(true, true).is_err(), "accepted {fault}");
+        let state = em.state.lock().unwrap();
+        assert!(state.writes.iter().all(|write| write.1 == TORQUE && write.2 == [0]), "{fault}");
+        assert!(!io.armed);
+    }
+}
+
+#[test]
+fn m2_reset_rejects_uncleared_or_inconsistent_position_readback() {
+    let current = position_word(-368).unwrap();
+    for feedback in [current, 3700] {
+        let (mut io, em, _file) = m2_home_fixture(current, CAL_ZERO[7]);
+        em.state.lock().unwrap().reset_feedback = Some((23, feedback));
+        assert!(io.set_torque_profile(true, true).is_err());
+        let state = em.state.lock().unwrap();
+        assert_eq!(state.writes.iter().filter(|write| write.0 == 23 && write.1 == 0x0a).count(), 1);
+        assert!(state.writes.iter().all(|write| write.1 == 0x0a ||
+            (write.1 == TORQUE && write.2 == [0])));
+        assert_eq!(state.torque, [0; NUM_JOINTS]);
+        assert!(!io.armed);
+    }
+}
+
+#[test]
+fn m2_normal_single_turn_pose_arms_without_any_turn_reset() {
+    let (mut io, em, _file) = m2_home_fixture(3728, CAL_ZERO[7]);
+    io.set_torque_profile(true, true).unwrap();
+    let state = em.state.lock().unwrap();
+    assert_eq!(state.torque, [1; NUM_JOINTS]);
+    assert_eq!(state.goals, state.counts);
+    assert!(state.writes.iter().all(|write| matches!(write.1, GOAL | GAIN) ||
+        (write.1 == TORQUE && write.2 == [1])));
+}
+
+#[test]
+fn m2_invalid_single_turn_wire_target_never_sends_a_partial_sync_packet() {
+    let file = CalibrationFile::new(SAVED);
+    let (mut io, master) = test_io(&file);
+    io.m2_home_guard = true;
+    for offset in [-4096, 4096] {
+        io.turn_offsets[3] = offset;
+        assert!(io.sync_write_positions(&DEFAULT_POSITION).is_err());
+        assert!(!pending(&master));
+    }
 }

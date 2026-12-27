@@ -625,7 +625,13 @@ impl ScsIo {
             }
             let [lower,upper]=self.limits[i];
             let logical=count.round().clamp(f64::from(lower),f64::from(upper))as i32;
-            let c=position_word(logical+self.turn_offsets[i])?;
+            let physical=logical+self.turn_offsets[i];
+            if self.m2_home_guard && !(0..4096).contains(&physical) {
+                return Err(IoError::Bus(format!(
+                    "M2 single-turn target outside 0..4095 for ID {id}: {physical}"
+                )));
+            }
+            let c=position_word(physical)?;
             p.extend_from_slice(&[id,c as u8,(c>>8)as u8]);
         }
         // Construct and validate all joints before sending any bytes.
@@ -708,13 +714,76 @@ impl ScsIo {
         if self.read_reg(32,TORQUE,1)?!=[0] {
             return Err(IoError::Bus("ID 32 torque-off verification failed before turn reset".into()));
         }
-        self.link.response(&frame(32,0x0a,&[]),0)?;
-        let after=signed_position(u16le(&self.read_reg(32,POS,2)?));
-        if !(0..4096).contains(&after) || after.abs_diff(count.rem_euclid(4096))>8
-            || self.read_reg(32,TORQUE,1)?!=[0] {
-            return Err(IoError::Bus("ID 32 turn reset verification failed".into()));
-        }
+        self.clear_position_turns(32,count)?;
         self.turn_offsets[7]=0;
+        Ok(())
+    }
+
+    fn clear_position_turns(&mut self, id: u8, count: i32) -> Result<()> {
+        self.link.response(&frame(id,0x0a,&[]),0)?;
+        let after=signed_position(u16le(&self.read_reg(id,POS,2)?));
+        if !(0..4096).contains(&after) || after.abs_diff(count.rem_euclid(4096))>8
+            || self.read_reg(id,TORQUE,1)?!=[0] {
+            return Err(IoError::Bus(format!("ID {id} turn reset verification failed")));
+        }
+        Ok(())
+    }
+
+    fn check_m2_single_turn_position(&self, slot: usize, raw: u16) -> Result<()> {
+        let current = signed_position(raw);
+        if !(0..4096).contains(&current) || logical_position(raw, self.limits[slot]) != current {
+            return Err(IoError::Bus(format!(
+                "M2 single-turn position not confirmed for ID {}: {current}",
+                JOINT_IDS[slot]
+            )));
+        }
+        Ok(())
+    }
+
+    fn reset_m2_turns_for_arming(&mut self, counts: [u16; NUM_JOINTS]) -> Result<()> {
+        let mut needs_reset = [false; NUM_JOINTS];
+        for (slot, raw) in counts.into_iter().enumerate() {
+            let current = signed_position(raw);
+            let normalized = current.rem_euclid(4096) as u16;
+            self.check_m2_single_turn_position(slot, normalized)?;
+            self.check_m2_home_distance(slot, normalized)?;
+            needs_reset[slot] = !(0..4096).contains(&current);
+        }
+        if !needs_reset.iter().any(|&needed| needed) {
+            return Ok(());
+        }
+
+        for &id in &JOINT_IDS {
+            if self.read_reg(id,TORQUE,1)? != [0] {
+                return Err(IoError::Bus(format!("ID {id} torque off not confirmed before M2 turn reset")));
+            }
+        }
+        for (slot, &id) in JOINT_IDS.iter().enumerate() {
+            if needs_reset[slot]
+                && (self.read_reg(id,33,1)? != [4] || self.read_reg(id,9,4)? != [0,0,255,15])
+            {
+                return Err(IoError::Bus(format!("ID {id} cannot reset M2 turns with this position configuration")));
+            }
+        }
+
+        for (slot, &id) in JOINT_IDS.iter().enumerate() {
+            if !needs_reset[slot] {
+                continue;
+            }
+            let raw = u16le(&self.read_reg(id,POS,2)?);
+            let current = signed_position(raw);
+            self.check_m2_home_distance(slot, raw)?;
+            let normalized = current.rem_euclid(4096) as u16;
+            self.check_m2_single_turn_position(slot, normalized)?;
+            self.check_m2_home_distance(slot, normalized)?;
+            if (0..4096).contains(&current) {
+                continue;
+            }
+            if self.read_reg(id,TORQUE,1)? != [0] {
+                return Err(IoError::Bus(format!("ID {id} torque off not confirmed before M2 turn reset")));
+            }
+            self.clear_position_turns(id, current)?;
+        }
         Ok(())
     }
     fn check_m2_home_distance(&self, slot: usize, raw: u16) -> Result<()> {
@@ -753,12 +822,15 @@ impl ScsIo {
             // Screen the entire pose before any goal, gain, torque-on or turn-reset write.
             let counts = self.arm_counts(reference)?;
             self.check_m2_home_counts(counts)?;
+            self.reset_m2_turns_for_arming(counts)?;
+        } else {
+            self.reset_head_yaw_turns()?;
         }
-        self.reset_head_yaw_turns()?;
         let first=self.arm_counts(reference)?;
         let second=if reference {first} else {self.checked_counts()?};
         for i in 0..NUM_JOINTS {
             if self.m2_home_guard {
+                self.check_m2_single_turn_position(i, second[i])?;
                 self.check_m2_home_distance(i, second[i])?;
             }
             if !reference && signed_position(first[i]).abs_diff(signed_position(second[i]))>8 {
@@ -776,6 +848,7 @@ impl ScsIo {
                 return Err(IoError::Bus(format!("ID {id} moved before arming")));
             }
             if self.m2_home_guard {
+                self.check_m2_single_turn_position(i, count)?;
                 self.check_m2_home_distance(i, count)?;
             }
             self.turn_offsets[i]=signed_position(count)-logical;
