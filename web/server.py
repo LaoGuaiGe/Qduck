@@ -490,10 +490,11 @@ class Gateway:
                         raise ApiError('已忽略过期指令', 409)
                 view = self.snapshot.view()
                 age = view.get('state_age_s')
-                if (age is None or not 0 <= age < .35 or view.get('connection_error')
-                        or not view.get('health', {}).get('imu', {}).get('ready')
-                        or (route == 'mode' and body.get('mode') == 'policy'
-                            and not view.get('models', {}).get('walk'))):
+                if age is None or not 0 <= age < .35 or view.get('connection_error'):
+                    raise ApiError('正在等待当前关节、IMU、网页指令和模型就绪', 409)
+                if not view.get('health', {}).get('imu', {}).get('ready'):
+                    raise ApiError('姿态传感器（IMU）未就绪，本次请求未执行', 409)
+                if route == 'mode' and body.get('mode') == 'policy' and not view.get('models', {}).get('walk'):
                     raise ApiError('正在等待当前关节、IMU、网页指令和模型就绪', 409)
                 if sequence is not None:
                     self.command_order = (client, sequence)
