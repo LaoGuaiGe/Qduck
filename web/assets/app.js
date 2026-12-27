@@ -320,20 +320,82 @@ function renderTorqueNotice() {
   banner.hidden = false;
 }
 
+// JOINT_IDS and DEFAULT_POSITION from the M2 robotd, in feedback order (radians).
+const domiHomeJoints = [
+  [20, '左髋偏航', 0.0782], [21, '左髋侧摆', 0.0614], [22, '左髋俯仰', 1.2164],
+  [23, '左膝', 0.6504], [24, '左踝', 0.2347], [30, '颈部俯仰', -0.5123],
+  [31, '头部俯仰', -0.4924], [32, '头部偏航', 0.0337], [33, '头部侧摆', 0.0874],
+  [34, '嘴部', 0.0123], [10, '右髋偏航', -0.0430], [11, '右髋侧摆', -0.0092],
+  [12, '右髋俯仰', -1.4021], [13, '右膝', -0.8237], [14, '右踝', -0.2945]
+];
+let domiHomePreview = null;
+
+function domiHomeWarnings(status, transportAge) {
+  const age = status?.feedback_age_ms;
+  const state = status?.state;
+  const models = status?.models;
+  if (!Number.isFinite(age) || age < 0 || !Number.isFinite(transportAge) || transportAge < 0
+      || age + transportAge >= 350 || status.connection_error !== ''
+      || status.backend !== 'xgoduck control flow in robotd; QDuck RK3576 1910 hardware'
+      || status.enabled !== false || state?.enabled !== false || state.policy !== 'xgo_off'
+      || models?.accepted !== true || models.walk !== 'line-5879.onnx' || models.stand !== 'stand.onnx') return [];
+  const ids = status.ids;
+  const joints = state.joints;
+  if (!Array.isArray(ids) || !Array.isArray(joints)
+      || ids.length !== domiHomeJoints.length || joints.length !== domiHomeJoints.length
+      || !domiHomeJoints.every(([id], i) => ids[i] === id && Number.isFinite(joints[i]))) return [];
+  return domiHomeJoints.filter(([, , home], i) => Math.abs(joints[i] - home) >= Math.PI);
+}
+
+function updateDomiHomePreview(status, transportAge = 0) {
+  const warnings = domiHomeWarnings(status, transportAge);
+  if (!warnings.length) {
+    if (domiHomePreview) {
+      domiHomePreview.hidden = true;
+      domiHomePreview.textContent = '';
+    }
+    return;
+  }
+  if (!domiHomePreview) {
+    const cameraPanel = document.querySelector('.camera-panel');
+    if (!cameraPanel) return;
+    domiHomePreview = document.createElement('div');
+    domiHomePreview.id = 'domi-home-preview';
+    domiHomePreview.setAttribute('role', 'status');
+    domiHomePreview.setAttribute('aria-atomic', 'true');
+    Object.assign(domiHomePreview.style, {
+      pointerEvents: 'none', color: 'var(--danger)', background: 'var(--panel)',
+      border: '1px solid var(--danger)', borderRadius: '8px', margin: '4px 6px',
+      padding: '4px 8px', fontSize: '13px', lineHeight: '1.35', overflowWrap: 'anywhere'
+    });
+    cameraPanel.append(domiHomePreview);
+  }
+  const [id, name] = warnings[0];
+  const joints = warnings.length === 1 ? id + ' 号' + name :
+    warnings.length + ' 个关节（ID ' + warnings.map(([joint]) => joint).join('、') + '）';
+  const text = joints + '有跨圈风险。请保持断力，轻放到标定 HOME 附近，勿硬掰。';
+  if (domiHomePreview.textContent !== text) domiHomePreview.textContent = text;
+  domiHomePreview.hidden = false;
+}
+
 // Display only telemetry fields provided by robotd.
 // Missing counters or per-servo torque remain unknown.
 setInterval(async()=>{if(statusBusy||document.hidden)return;statusBusy=true;
 const statusAbort=new AbortController(),statusTimer=setTimeout(()=>statusAbort.abort(),2500);
 let statusReceived=false;
 try{
+const previewStart=performance.now();
 let s=streamedStatus;
+let previewDelay=s ? previewStart-streamedAt : 0;
 if(!s||performance.now()-streamedAt>1000){
   const r=await fetch('/api/status',{headers:{'X-Control-Id':controlId},signal:statusAbort.signal});
   if(!r.ok)throw new Error('机器人状态读取失败，请检查连接');
   s=await r.json();
+  previewDelay=performance.now()-previewStart;
 }
 statusReceived=true;
 updateTorqueNotice(s);
+updateDomiHomePreview(s,previewDelay);
 const fresh=s.feedback_age_ms!=null&&s.feedback_age_ms<1500&&!s.connection_error;
 const control=s.control||{};
 if(usbMonitor){
@@ -395,7 +457,7 @@ $('calibration-status').textContent=t('标定状态：{status} · 文件 {file} 
 });
 $('calibration-status').className=cal.state==='applied'?'hint':'warn';
 if(usbMonitor)window.k230dFeedback(s);
-}catch(e){if(!statusReceived)updateTorqueNotice(null);webAllowed=false;k230dOwner=false;resetInput();$('online-dot').classList.remove('online');$('connection-label').textContent=t('连接中断');$('control-guide').textContent=t('等待机器人重新连接');for(const b of document.querySelectorAll('[data-mode],[data-skill],#call'))b.disabled=true;showError(e.name==='AbortError'?new Error('机器人状态读取超时，请检查连接'):e);}finally{clearTimeout(statusTimer);statusBusy=false;}},250);
+}catch(e){if(!statusReceived){updateTorqueNotice(null);updateDomiHomePreview(null);}webAllowed=false;k230dOwner=false;resetInput();$('online-dot').classList.remove('online');$('connection-label').textContent=t('连接中断');$('control-guide').textContent=t('等待机器人重新连接');for(const b of document.querySelectorAll('[data-mode],[data-skill],#call'))b.disabled=true;showError(e.name==='AbortError'?new Error('机器人状态读取超时，请检查连接'):e);}finally{clearTimeout(statusTimer);statusBusy=false;}},250);
 
 function navigationURL(target){
  const url=new URL('/navigate',location.href);url.port=location.protocol==='https:'?'':document.querySelector('meta[name="setup-port"]').content;url.searchParams.set('target',target);url.searchParams.set('source','control');url.searchParams.set('lang',controlLocale.language);return url.href;
