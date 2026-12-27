@@ -175,6 +175,10 @@ impl<T: RobotIo> Safety<T> {
         Ok(())
     }
 
+    pub fn verify_home(&self) -> Result<(), IoError> {
+        self.io.verify_home()
+    }
+
     /// The gain last written to the servos, or `None` before the first write. This is what
     /// the robot is running at, which is not always what the caller asked for.
     pub fn gain(&self) -> Option<u16> {

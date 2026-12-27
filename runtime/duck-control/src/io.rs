@@ -124,6 +124,9 @@ pub trait RobotIo {
     /// None retains the legacy model bounds for other backends.
     fn target_ranges(&self) -> Option<[(f64, f64); NUM_JOINTS]> { None }
 
+    /// Check whether the most recent measured pose can safely return to HOME.
+    fn verify_home(&self) -> Result<()> { Ok(()) }
+
     /// One transaction: joints and IMU together.
     fn read(&mut self) -> Result<Sensors>;
     fn write(&mut self, targets: &JointTargets) -> Result<()>;

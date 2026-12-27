@@ -160,7 +160,7 @@ fn load_limits(path: &Path) -> Result<[[u16; 2]; NUM_JOINTS]> {
     parse_limits(&bytes)
 }
 
-pub struct ScsIo { link: Link, imu: Option<Reader>, imu_arm_generation: Option<u64>, last_imu: ImuData, imu_misses: (u64, u64), kd: u16, enable_gain: Option<u16>, armed: bool, cal_zero: [u16; NUM_JOINTS], cal_sign: [f64; NUM_JOINTS], limits: [[u16; 2]; NUM_JOINTS], gain_profile: Option<JointGainProfile>, turn_offsets: [i32;NUM_JOINTS] }
+pub struct ScsIo { link: Link, imu: Option<Reader>, imu_arm_generation: Option<u64>, last_imu: ImuData, imu_misses: (u64, u64), kd: u16, enable_gain: Option<u16>, armed: bool, cal_zero: [u16; NUM_JOINTS], cal_sign: [f64; NUM_JOINTS], limits: [[u16; 2]; NUM_JOINTS], gain_profile: Option<JointGainProfile>, turn_offsets: [i32;NUM_JOINTS], m2_home_guard: bool, last_counts: Option<[u16; NUM_JOINTS]> }
 
 fn checksum(body: &[u8]) -> u8 { (!body.iter().map(|v| *v as u16).sum::<u16>()) as u8 }
 fn frame(id: u8, instr: u8, params: &[u8]) -> Vec<u8> { let mut b = vec![id, (params.len()+2) as u8, instr]; b.extend_from_slice(params); let mut o=vec![0xff,0xff]; o.extend_from_slice(&b); o.push(checksum(&b)); o }
@@ -230,6 +230,12 @@ impl ScsIo {
         let limits = calibration.limits;
         let gain_profile = load_gain_profile(Path::new(JOINT_GAIN_FILE))?;
         let link = Link::open(port, k230d)?;
+        // Cover daemon and standalone init even when the CLI has no profile environment.
+        let m2_home_guard = !k230d
+            && matches!(
+                std::fs::read("/proc/device-tree/model"),
+                Ok(model) if model == b"Quectel PI M2 RK3576 Board\0"
+            );
         let imu = match cfg {
             Some(c)=>{
                 let profile=match std::fs::read(visual) {
@@ -241,7 +247,7 @@ impl ScsIo {
                 Some(Reader::start(c,cal).map_err(|e|IoError::Bus(e.to_string()))?)
             },None=>None
         };
-        Ok(Self { cal_zero:calibration.zero, cal_sign:calibration.sign, link, imu, imu_arm_generation:None, last_imu: ImuData::default(), imu_misses:(0,0), kd:0, enable_gain:None, armed:false, limits, gain_profile, turn_offsets:[0;NUM_JOINTS] })
+        Ok(Self { cal_zero:calibration.zero, cal_sign:calibration.sign, link, imu, imu_arm_generation:None, last_imu: ImuData::default(), imu_misses:(0,0), kd:0, enable_gain:None, armed:false, limits, gain_profile, turn_offsets:[0;NUM_JOINTS], m2_home_guard, last_counts: None })
     }
 }
 
@@ -641,6 +647,7 @@ impl ScsIo {
     fn cut_all_torque(&mut self)->Result<()> {
         self.armed=false;
         self.imu_arm_generation=None;
+        self.last_counts=None;
         let mut failed=Vec::new();
         for &id in &JOINT_IDS {
             let mut off=false;
@@ -710,6 +717,28 @@ impl ScsIo {
         self.turn_offsets[7]=0;
         Ok(())
     }
+    fn check_m2_home_distance(&self, slot: usize, raw: u16) -> Result<()> {
+        let current = signed_position(raw);
+        let offset = current - logical_position(raw, self.limits[slot]);
+        let [lo, hi] = self.limits[slot];
+        let home = i32::from(self.cal_zero[slot].clamp(lo, hi)) + offset;
+        let distance = current.abs_diff(home);
+        if distance >= 2048 {
+            return Err(IoError::Bus(format!(
+                "M2 HOME refused for ID {}: current {current}, target {home}, distance {distance} counts (at least half a turn)",
+                JOINT_IDS[slot]
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_m2_home_counts(&self, counts: [u16; NUM_JOINTS]) -> Result<()> {
+        for (slot, raw) in counts.into_iter().enumerate() {
+            self.check_m2_home_distance(slot, raw)?;
+        }
+        Ok(())
+    }
+
     fn arm_at_current_profile(&mut self, reference:bool, imu_generation:Option<u64>)->Result<()> {
         let kp=self.enable_gain.ok_or_else(||IoError::Bus("SCS enable gain has not been configured".into()))?;
         if self.link.board.is_some() {
@@ -720,10 +749,18 @@ impl ScsIo {
                 }
             }
         }
+        if self.m2_home_guard {
+            // Screen the entire pose before any goal, gain, torque-on or turn-reset write.
+            let counts = self.arm_counts(reference)?;
+            self.check_m2_home_counts(counts)?;
+        }
         self.reset_head_yaw_turns()?;
         let first=self.arm_counts(reference)?;
         let second=if reference {first} else {self.checked_counts()?};
         for i in 0..NUM_JOINTS {
+            if self.m2_home_guard {
+                self.check_m2_home_distance(i, second[i])?;
+            }
             if !reference && signed_position(first[i]).abs_diff(signed_position(second[i]))>8 {
                 return Err(IoError::Bus(format!("refusing to arm moving ID {}",JOINT_IDS[i])));
             }
@@ -737,6 +774,9 @@ impl ScsIo {
             if !reference && (!(i32::from(lo)..=i32::from(hi)).contains(&logical)
                 || signed_position(count).abs_diff(signed_position(second[i]))>8) {
                 return Err(IoError::Bus(format!("ID {id} moved before arming")));
+            }
+            if self.m2_home_guard {
+                self.check_m2_home_distance(i, count)?;
             }
             self.turn_offsets[i]=signed_position(count)-logical;
             self.check_arm_orientation(imu_generation)?;
@@ -795,10 +835,20 @@ impl ScsIo {
         let start=match self.present_positions() {Ok(p)=>p,Err(e)=>return self.fail_closed(e)};
         let steps=(d.as_secs_f64()/tick.as_secs_f64()).ceil().max(1.0)as usize;
         for k in 1..=steps {
+            let frame_start = Instant::now();
+            if self.m2_home_guard
+                && let Err(error) = self.read().and_then(|_| self.verify_home())
+            {
+                return if self.armed { self.fail_closed(error) } else { Err(error) };
+            }
             let fraction=k as f64/steps as f64;
             let positions=std::array::from_fn(|i|start[i]+(t[i]-start[i])*fraction);
             self.write(&JointTargets::new(positions))?;
-            std::thread::sleep(tick);
+            std::thread::sleep(if self.m2_home_guard {
+                tick.saturating_sub(frame_start.elapsed())
+            } else {
+                tick
+            });
         }
         Ok(())
     }
@@ -813,16 +863,43 @@ impl RobotIo for ScsIo {
         }))
     }
 
+    fn verify_home(&self) -> Result<()> {
+        if !self.m2_home_guard {
+            return Ok(());
+        }
+        let counts = self.last_counts.ok_or_else(|| {
+            IoError::Bus("M2 HOME refused: no fresh motor positions".into())
+        })?;
+        self.check_m2_home_counts(counts)
+    }
+
     fn read(&mut self) -> Result<Sensors> {
+        self.last_counts = None;
         let mut s = Sensors::default();
         let blocks = self.link.feedback_blocks()?;
+        let counts = std::array::from_fn(|i| u16le(&blocks[i][..2]));
+        let offsets = std::array::from_fn(|i| {
+            signed_position(counts[i]) - logical_position(counts[i], self.limits[i])
+        });
+        if self.m2_home_guard && self.armed {
+            for (i, offset) in offsets.into_iter().enumerate() {
+                if offset != self.turn_offsets[i] {
+                    // Publishing the new offset would shift the next goal by a whole turn.
+                    crate::io_trace::feedback(&blocks);
+                    let current = signed_position(counts[i]);
+                    let old_offset = self.turn_offsets[i];
+                    return self.fail_closed(IoError::Bus(format!(
+                        "M2 turn changed with torque on for ID {}: current {current}, offset {old_offset} -> {offset} counts",
+                        JOINT_IDS[i]
+                    )));
+                }
+            }
+        }
         for (i, block) in blocks.iter().enumerate() {
             Self::decode_cal(i,block,&mut s,&self.cal_zero,&self.cal_sign,&self.limits)?;
         }
-        self.turn_offsets = std::array::from_fn(|i| {
-            let raw = u16le(&blocks[i][..2]);
-            signed_position(raw) - logical_position(raw,self.limits[i])
-        });
+        self.turn_offsets = offsets;
+        self.last_counts = Some(counts);
         if let Some(i) = self.imu.as_ref() {
             match i.sample_during_arm(self.imu_arm_generation) {
                 Some(v) => { self.last_imu=v; self.imu_misses.1=0 },

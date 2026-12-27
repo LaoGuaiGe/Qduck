@@ -70,7 +70,9 @@ fn power_emulator(initial:PowerState)->(ScsIo,PowerEmulator,CalibrationFile) {
                     if s.reject_position==Some(id){error=2;}
                     let drift=if s.moving==Some(id) && s.position_reads[slot]>1 {20} else {0};
                     s.counts[slot]+=drift;
-                    s.counts[slot].to_le_bytes().to_vec()
+                    let mut data = s.counts[slot].to_le_bytes().to_vec();
+                    data.resize(n, 0);
+                    data
                 },
                 GOAL=>if s.bad_goal==Some(id){vec![0,0]}else{s.goals[slot].to_le_bytes().to_vec()},
                 GAIN=>if s.bad_gain==Some(id){vec![32,40]}else{s.gains[slot].to_vec()},
@@ -328,4 +330,92 @@ fn xgo_power_single_turn_head_yaw_does_not_reset_any_servo() {
     let s=em.state.lock().unwrap();
     assert!(!s.writes.iter().any(|(_,a,_)|*a==0x0a));
     assert_eq!(s.goals[7],CAL_ZERO[7]);
+}
+
+fn m2_home_fixture(id23: u16, head_yaw: u16) -> (ScsIo, PowerEmulator, CalibrationFile) {
+    let mut state = PowerState::boot();
+    state.counts[3] = id23;
+    state.counts[7] = head_yaw;
+    let (mut io, emulator, file) = power_emulator(state);
+    io.m2_home_guard = true;
+    io.cal_zero[3] = 3644;
+    io.limits[3] = [0, 4095];
+    (io, emulator, file)
+}
+
+#[test]
+fn m2_home_refuses_long_or_half_turn_before_any_motion_write() {
+    for (raw, distance) in [(99, 3545), (1596, 2048)] {
+        let (mut io, em, _file) = m2_home_fixture(raw, CAL_ZERO[7] + 4096);
+        let error = io.set_torque_profile(true, true).unwrap_err().to_string();
+        assert!(error.contains(&format!(
+            "ID 23: current {raw}, target 3644, distance {distance} counts"
+        )), "{error}");
+        let state = em.state.lock().unwrap();
+        assert!(state.writes.iter().all(|write| write.1 == TORQUE && write.2 == [0]));
+        assert_eq!(state.writes.len(), NUM_JOINTS);
+        assert_eq!(state.torque, [0; NUM_JOINTS]);
+        assert!(!io.armed);
+    }
+}
+
+#[test]
+fn m2_home_accepts_just_under_half_a_turn() {
+    let (mut io, em, _file) = m2_home_fixture(1597, CAL_ZERO[7]);
+    io.set_torque_profile(true, true).unwrap();
+    let state = em.state.lock().unwrap();
+    assert_eq!(state.goals[3], 1597);
+    assert_eq!(state.torque, [1; NUM_JOINTS]);
+    assert!(!state.unsafe_enable);
+}
+
+#[test]
+fn m2_armed_turn_boundary_cuts_torque_before_accepting_new_offset() {
+    for (start, end, old_offset) in [(4095, 4096, 0), (4096, 4095, 4096)] {
+        // Keep HOME near the initial position on either side of this count boundary.
+        let (mut io, em, _file) = m2_home_fixture(start, CAL_ZERO[7]);
+        if start == 4096 {
+            io.cal_zero[3] = 452;
+        }
+        io.set_torque_profile(true, true).unwrap();
+        io.read().unwrap();
+        assert_eq!(io.turn_offsets[3], old_offset);
+        {
+            let mut state = em.state.lock().unwrap();
+            state.counts[3] = end;
+            state.writes.clear();
+        }
+        let error = io.read().unwrap_err().to_string();
+        assert!(error.contains(&format!("M2 turn changed with torque on for ID 23: current {end}")), "{error}");
+        assert_eq!(io.turn_offsets[3], old_offset);
+        assert!(!io.armed);
+        assert!(io.write(&JointTargets::new(DEFAULT_POSITION)).is_err());
+        let state = em.state.lock().unwrap();
+        assert_eq!(state.torque, [0; NUM_JOINTS]);
+        assert_eq!(state.writes.len(), NUM_JOINTS);
+        assert!(state.writes.iter().all(|write| write.1 == TORQUE && write.2 == [0]));
+    }
+}
+
+#[test]
+fn m2_repeated_home_checks_same_turn_counts_and_cli_cuts_torque() {
+    let (mut io, em, _file) = m2_home_fixture(3644, CAL_ZERO[7]);
+    io.set_torque_profile(true, true).unwrap();
+    io.read().unwrap();
+    io.verify_home().unwrap();
+    {
+        let mut state = em.state.lock().unwrap();
+        state.counts[3] = 99;
+        state.writes.clear();
+    }
+    io.read().unwrap();
+    assert_eq!(io.turn_offsets[3], 0);
+    let error = io.verify_home().unwrap_err().to_string();
+    assert!(error.contains("ID 23: current 99, target 3644, distance 3545 counts"), "{error}");
+    assert!(io.armed);
+    assert!(io.interpolate_to(&DEFAULT_POSITION, Duration::ZERO, Duration::from_millis(20)).is_err());
+    let state = em.state.lock().unwrap();
+    assert_eq!(state.torque, [0; NUM_JOINTS]);
+    assert_eq!(state.writes.len(), NUM_JOINTS);
+    assert!(state.writes.iter().all(|write| write.1 == TORQUE && write.2 == [0]));
 }

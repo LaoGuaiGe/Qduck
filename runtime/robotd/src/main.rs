@@ -2332,6 +2332,23 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        if !xgo_arm_tick && matches!(bringup, Bringup::Homing { .. })
+            && let Err(error) = safety.verify_home()
+        {
+            intents.set_enabled(false);
+            snapshot.enabled = false;
+            bringup = Bringup::Limp;
+            was_driving = false;
+            mode_change = None;
+            state.homed.store(false, Ordering::Relaxed);
+            state.torque_off_reason.store(Some(Arc::new(format!("{fault_scope}:arm:{error}"))));
+            tracing::warn!(%error, "HOME ramp refused");
+            if let Err(error) = safety.set_torque(false) {
+                tracing::error!(%error, "torque-off unconfirmed");
+                intents.request_relax();
+            }
+        }
+
         // The ramp finishing is what makes the policy eligible to drive.
         if let Bringup::Homing { .. } = bringup
             && bringup.homing_target(tick_start).is_none()
