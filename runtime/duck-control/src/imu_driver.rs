@@ -181,6 +181,16 @@ fn transient_i2c_error(_error: &io::Error) -> bool {
     false
 }
 
+fn m2_read_backoff(backoff: u64, draining_fifo: &mut bool, result: &io::Result<Sample>, any: bool) -> u64 {
+    let discarded_batch = *draining_fifo && result.is_ok();
+    *draining_fifo = result.as_ref().is_err_and(|error| {
+        error.kind() == io::ErrorKind::WouldBlock && error.raw_os_error().is_none()
+    });
+    // A 60 Hz FIFO can outfill the 16-word drain once polling backs off. Keep
+    // polling through backlog and the first clean drain without publishing them.
+    if any || *draining_fifo || discarded_batch { 20 } else { (backoff * 2).min(500) }
+}
+
 impl Status {
     fn retained_at(&self, now: Instant) -> bool {
         self.hold_until.is_some_and(|deadline| now < deadline)
@@ -457,6 +467,7 @@ impl Reader {
                 let mut last_error = None;
                 let mut recovery = M2ReadRecovery::default();
                 let mut last_continuity = 0;
+                let mut draining_fifo = false;
                 while !quit.load(Ordering::Acquire) {
                     let result = d.read();
                     let now = Instant::now();
@@ -464,6 +475,7 @@ impl Reader {
                         sample.quat.is_some() || sample.gyro.is_some() || sample.accel.is_some()
                     });
                     if retry_lsm {
+                        backoff = m2_read_backoff(backoff, &mut draining_fifo, &result, any);
                         let status = recovery.update(&mut p, result, caps, now);
                         let retained = status.retained_at(now);
                         if status.error != last_error && let Some(error) = &status.error {
@@ -480,7 +492,6 @@ impl Reader {
                         }
                         last_error = status.error.clone();
                         last_continuity = status.continuity;
-                        backoff = if any { 20 } else { (backoff * 2).min(500) };
                         shared.store(Arc::new(status));
                         thread::park_timeout(if retained { M2_RETRY_INTERVAL } else { Duration::from_millis(backoff) });
                         continue;
@@ -600,6 +611,35 @@ mod tests {
         let mut stale=(**previous).clone();
         stale.sample.quat.as_mut().unwrap().at=now-Duration::from_millis(151);
         reader.state.store(Arc::new(stale));assert!(!reader.ready());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m2_fifo_backlog_drains_without_exponential_backoff() {
+        let mut backoff = 40;
+        let mut draining_fifo = false;
+        let mut pending = 120;
+        for _ in 0..12 {
+            if pending <= 16 {
+                break;
+            }
+            let overloaded = Err(io::Error::new(io::ErrorKind::WouldBlock,
+                "LSM FIFO backlog; draining stale samples"));
+            backoff = m2_read_backoff(backoff, &mut draining_fifo, &overloaded, false);
+            assert_eq!(backoff, 20, "backlog must drain at the normal polling rate");
+            // The chip produces 60 words/s and pops at most 16 each poll.
+            pending = pending - 16 + (60 * backoff).div_ceil(1000);
+        }
+        assert!(pending <= 16, "FIFO should reach the one-batch drain threshold");
+        let empty = Ok(Sample::default());
+        backoff = m2_read_backoff(backoff, &mut draining_fifo, &empty, false);
+        assert_eq!(backoff, 20, "discarding the quarantine batch keeps normal polling");
+        backoff = m2_read_backoff(backoff, &mut draining_fifo, &empty, false);
+        assert_eq!(backoff, 40, "ordinary empty polls still back off");
+        let eagain = Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        assert_eq!(eagain.as_ref().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        backoff = m2_read_backoff(backoff, &mut draining_fifo, &eagain, false);
+        assert_eq!(backoff, 80, "a real adapter error with the same kind still backs off");
     }
 
     #[cfg(target_os = "linux")]
