@@ -123,3 +123,58 @@ test('stale feedback and old streamed feedback both hide the prediction', async 
     await receive(snap, 309);
     assert.equal(preview()?.textContent, ankleNotice);
 });
+
+test('preview expires on its own timer without receiving another status', async () => {
+    const current = now;
+    const originalSetTimeout = ctx.setTimeout;
+    const originalClearTimeout = ctx.clearTimeout;
+    const scheduled = new Map();
+    let next = 0;
+    ctx.setTimeout = (run, delay) => {
+        const id = ++next;
+        scheduled.set(id, {run, end: now + delay});
+        return id;
+    };
+    ctx.clearTimeout = id => scheduled.delete(id);
+    const runTimers = () => {
+        for (const [id, timer] of scheduled) {
+            if (timer.end <= now) {
+                scheduled.delete(id);
+                timer.run();
+            }
+        }
+    };
+
+    try {
+        await receive(overHalfTurn());
+        assert.equal(preview().hidden, false);
+        now = current + 337;
+        runTimers();
+        assert.equal(preview().hidden, false);
+        now += 1;
+        runTimers();
+        assert.equal(preview().hidden, true);
+    } finally {
+        ctx.setTimeout = originalSetTimeout;
+        ctx.clearTimeout = originalClearTimeout;
+    }
+});
+
+test('a stuck status request does not keep the last prediction visible', async () => {
+    await receive(overHalfTurn());
+    assert.equal(preview().hidden, false);
+    const originalFetch = ctx.fetch;
+    let resolveStatus;
+    ctx.fetch = () => new Promise(resolve => { resolveStatus = resolve; });
+    now += 250;
+    const pending = poll();
+    try {
+        now += 150;
+        await poll();
+        assert.equal(preview().hidden, true);
+    } finally {
+        resolveStatus({ok: true, json: async () => snapshot()});
+        await pending;
+        ctx.fetch = originalFetch;
+    }
+});

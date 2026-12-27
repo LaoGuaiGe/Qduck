@@ -328,14 +328,17 @@ const domiHomeJoints = [
   [34, '嘴部', 0.0123], [10, '右髋偏航', -0.0430], [11, '右髋侧摆', -0.0092],
   [12, '右髋俯仰', -1.4021], [13, '右膝', -0.8237], [14, '右踝', -0.2945]
 ];
+const domiHomeMaxAge = 350;
 let domiHomePreview = null;
+let domiHomePreviewDeadline = null;
+let domiHomePreviewTimer = null;
 
 function domiHomeWarnings(status, transportAge) {
   const age = status?.feedback_age_ms;
   const state = status?.state;
   const models = status?.models;
   if (!Number.isFinite(age) || age < 0 || !Number.isFinite(transportAge) || transportAge < 0
-      || age + transportAge >= 350 || status.connection_error !== ''
+      || age + transportAge >= domiHomeMaxAge || status.connection_error !== ''
       || status.backend !== 'xgoduck control flow in robotd; QDuck RK3576 1910 hardware'
       || status.enabled !== false || state?.enabled !== false || state.policy !== 'xgo_off'
       || models?.accepted !== true || models.walk !== 'line-5879.onnx' || models.stand !== 'stand.onnx') return [];
@@ -347,13 +350,25 @@ function domiHomeWarnings(status, transportAge) {
   return domiHomeJoints.filter(([, , home], i) => Math.abs(joints[i] - home) >= Math.PI);
 }
 
+function hideDomiHomePreview() {
+  if (domiHomePreviewTimer !== null) clearTimeout(domiHomePreviewTimer);
+  domiHomePreviewTimer = domiHomePreviewDeadline = null;
+  if (domiHomePreview) {
+    domiHomePreview.hidden = true;
+    domiHomePreview.textContent = '';
+  }
+}
+
+function expireDomiHomePreview() {
+  if (domiHomePreviewDeadline !== null && performance.now() >= domiHomePreviewDeadline) {
+    hideDomiHomePreview();
+  }
+}
+
 function updateDomiHomePreview(status, transportAge = 0) {
   const warnings = domiHomeWarnings(status, transportAge);
   if (!warnings.length) {
-    if (domiHomePreview) {
-      domiHomePreview.hidden = true;
-      domiHomePreview.textContent = '';
-    }
+    hideDomiHomePreview();
     return;
   }
   if (!domiHomePreview) {
@@ -376,11 +391,19 @@ function updateDomiHomePreview(status, transportAge = 0) {
   const text = joints + '有跨圈风险。请保持断力，轻放到标定 HOME 附近，勿硬掰。';
   if (domiHomePreview.textContent !== text) domiHomePreview.textContent = text;
   domiHomePreview.hidden = false;
+
+  const remaining = domiHomeMaxAge - status.feedback_age_ms - transportAge;
+  const deadline = performance.now() + remaining;
+  if (domiHomePreviewTimer !== null) clearTimeout(domiHomePreviewTimer);
+  domiHomePreviewDeadline = deadline;
+  domiHomePreviewTimer = setTimeout(() => {
+    if (domiHomePreviewDeadline === deadline) hideDomiHomePreview();
+  }, Math.ceil(remaining));
 }
 
 // Display only telemetry fields provided by robotd.
 // Missing counters or per-servo torque remain unknown.
-setInterval(async()=>{if(statusBusy||document.hidden)return;statusBusy=true;
+setInterval(async()=>{expireDomiHomePreview();if(statusBusy||document.hidden)return;statusBusy=true;
 const statusAbort=new AbortController(),statusTimer=setTimeout(()=>statusAbort.abort(),2500);
 let statusReceived=false;
 try{
