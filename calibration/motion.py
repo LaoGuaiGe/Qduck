@@ -2,34 +2,85 @@
 import math
 import time
 
+from hardware import Bus
+
 COUNT_DEG=360/4096
 SPEED_UNIT_DEG_S=.732*360/60
+HOME_HALF_TURN = 2048
+
+
+def check_home_position(sid, target, current, signed, powered):
+    if (type(current) is not int or not 0 <= current <= 4095
+            or type(signed) is not int or signed % 4096 != current):
+        raise IOError(f'ID {sid} 回HOME时位置反馈无效')
+    if powered and signed != current:
+        raise IOError(f'ID {sid} 回HOME时发现圈数偏移，已上力时不能清圈')
+    distance = abs(target - current)
+    if distance >= HOME_HALF_TURN:
+        raise ValueError(f'ID {sid} 回HOME路径达到半圈：当前位置 {current}，HOME {target}，相差 {distance} 个计数')
+
 
 class MotionController:
     def __init__(self,bus):
         self.bus=bus; self.job=None; self.status={'active':False,'message':'没有实物运动任务'}
+
+    def read_home_start(self, sid, target):
+        try:
+            mode = self.bus.read(sid, 33, 1)
+            torque = self.bus.read(sid, 40, 1)
+            position = self.bus.read(sid, 56, 2)
+        except OSError as error:
+            raise IOError(f'ID {sid} 无法读取回HOME所需反馈：{error}') from error
+        if mode not in (b'\0', b'\4'):
+            raise ValueError(f'ID {sid} 舵机不是位置模式，不能回HOME')
+        if torque not in (b'\0', b'\1'):
+            raise IOError(f'ID {sid} 回HOME前力矩状态未知')
+        if len(position) != 2:
+            raise IOError(f'ID {sid} 回HOME时位置反馈无效')
+        current = int.from_bytes(position, 'little')
+        raw = getattr(self.bus, 'raw_positions', {}).get(sid, current)
+        powered = torque == b'\1'
+        signed = Bus.signed_position(raw)
+        check_home_position(sid, target, current, signed, powered)
+        if signed != current and self.bus.read(sid, 9, 4) != bytes([0, 0, 255, 15]):
+            raise IOError(f'ID {sid} 硬件范围不允许清圈，未开始回HOME')
+        return current, powered
 
     def start(self,sid,targets,speed,kind,labels,now=None):
         if self.job: raise ValueError('已有运动任务，请等完成或点击停止')
         if type(speed) not in (int,float) or not math.isfinite(speed) or not SPEED_UNIT_DEG_S<=speed<=20:
             raise ValueError('速度需在4.4～20度/秒之间')
         if not targets or any(type(p) is not int or not 0<=p<=4095 for p in targets): raise ValueError('目标计数无效')
-        if self.bus.read(sid,33,1) not in (b'\0',b'\4'): raise ValueError('舵机不是位置模式')
-        current=int.from_bytes(self.bus.read(sid,56,2),'little')
-        if not 0<=current<=4095: raise IOError('当前位置无效')
-        state=self.bus.read(sid,40,1)[0]
-        if state not in (0,1): raise IOError('力矩状态未知')
+        home = kind == 'home'
+        if home:
+            current, state = self.read_home_start(sid, targets[0])
+        else:
+            if self.bus.read(sid,33,1) not in (b'\0',b'\4'): raise ValueError('舵机不是位置模式')
+            current=int.from_bytes(self.bus.read(sid,56,2),'little')
+            if not 0<=current<=4095: raise IOError('当前位置无效')
+            state=self.bus.read(sid,40,1)[0]
+            if state not in (0,1): raise IOError('力矩状态未知')
         units=max(1,int(speed/SPEED_UNIT_DEG_S))
         try:
             # Configure the speed before arming; torque-on captures the current goal.
             if state:self.bus.goal(sid,current)
             self.bus.set_speed(sid,units)
-            if not state: self.bus.torque(sid,True)
-            current=int.from_bytes(self.bus.read(sid,56,2),'little')
-            if not 0<=current<=4095: raise IOError('上力后位置无效')
-        except Exception:
+            if not state:
+                if home and self.read_home_start(sid, targets[0])[1]:
+                    raise IOError(f'ID {sid} 回HOME准备期间力矩状态发生变化')
+                self.bus.torque(sid,True)
+            if home:
+                current, powered = self.read_home_start(sid, targets[0])
+                if not powered:
+                    raise IOError(f'ID {sid} 回HOME前未确认上力')
+            else:
+                current=int.from_bytes(self.bus.read(sid,56,2),'little')
+                if not 0<=current<=4095: raise IOError('上力后位置无效')
+        except Exception as error:
             try:self.bus.torque(sid,False)
             except Exception:pass
+            if home and not str(error).startswith(f'ID {sid} '):
+                raise IOError(f'ID {sid} 回HOME准备失败：{error}') from error
             raise
         now=time.monotonic() if now is None else now
         rate=units*SPEED_UNIT_DEG_S/COUNT_DEG
@@ -49,6 +100,10 @@ class MotionController:
             if r.get('torque') is not True: raise IOError('运动舵机已松力矩，任务取消')
             if now>j['deadline']: raise IOError('未在预计时间到达目标，已取消任务并松力矩')
             target=j['targets'][j['stage']]
+            if j['kind'] == 'home':
+                check_home_position(j['id'], target, r['count'], r.get('position_signed'), True)
+                if abs(r['count'] - j['previous_feedback']) >= HOME_HALF_TURN:
+                    raise IOError(f"ID {j['id']} 回HOME时位置反馈跳变达到半圈")
             dt=min(.1,max(0,now-j['last']));j['last']=now
             remaining=target-j['position']; distance=j['rate']*dt
             j['position']=float(target) if abs(remaining)<=distance else j['position']+math.copysign(distance,remaining)
@@ -78,7 +133,12 @@ class MotionController:
                     j['stage']+=1;j['settled']=0
                     target=j['targets'][j['stage']];j['deadline']=now+abs(target-j['position'])/j['rate']+5
                     self.status.update(stage=j['stage'],target=target,message=j['labels'][j['stage']])
-        except Exception as e:self.cancel(str(e),release=True,error=True)
+        except Exception as error:
+            message = str(error)
+            prefix = f"ID {j['id']} "
+            if j['kind'] == 'home' and not message.startswith(prefix):
+                message = prefix + message
+            self.cancel(message, release=True, error=True)
 
     def cancel(self,message='已停止并保持当前位置',release=False,error=False):
         if not self.job:return {'active':False,'message':'当前没有实物运动任务'}
@@ -124,6 +184,8 @@ class MotionCoordinator:
     def start_home(self,targets,speed=5):
         if self.job:raise ValueError('已有运动任务，请先停止')
         if not targets or any(type(v) is not int or not 0<=v<=4095 for v in targets.values()):raise ValueError('HOME计数无效')
+        for sid, target in targets.items():
+            self.single.read_home_start(sid, target)
         self.mode='group';self.members=[]
         try:
             for sid,target in targets.items():
