@@ -286,6 +286,20 @@ function updateTorqueNotice(status) {
   renderTorqueNotice();
 }
 
+function describeTorqueReason(reason) {
+  if (!reason) return null;
+  if (reason.raw === 'm2:fall') return t('机身倾斜超过保护角度，请先断力并扶正机身。');
+
+  const home = /^m2:arm:(?:(?:bus transaction failed|bus): )*M2 HOME refused for ID ([1-9]\d{0,2}): current -?\d+, target -?\d+, distance \d+ counts \(at least half a turn\)(?:; [^\r\n]+)?$/.exec(reason.raw);
+  if (home) return t('舵机 ID {id} 的回零行程达到半圈保护阈值，本次回零未执行。请保持断力。', {id: home[1]});
+
+  const turn = /^m2:feedback:(?:(?:bus transaction failed|bus): )*M2 turn changed with torque on for ID ([1-9]\d{0,2}): current -?\d+, offset -?\d+ -> -?\d+ counts(?:; [^\r\n]+)?$/.exec(reason.raw);
+  if (turn) return t('舵机 ID {id} 检测到跨圈，已触发保护。请保持断力。', {id: turn[1]});
+
+  return t(Object.hasOwn(torqueReasons, reason.code)
+    ? torqueReasons[reason.code] : '主控报告了保护事件，具体原因未识别。');
+}
+
 function renderTorqueNotice() {
   const banner = $('torque-notice');
   if (!torqueNotice) {
@@ -293,8 +307,7 @@ function renderTorqueNotice() {
     return;
   }
   const {kind, reason} = torqueNotice;
-  const detail = reason && t(Object.hasOwn(torqueReasons, reason.code)
-    ? torqueReasons[reason.code] : '主控报告了保护事件，具体原因未识别。');
+  const detail = describeTorqueReason(reason);
   const unknown = kind !== 'off';
   const title = kind === 'unknown' ? t('反馈暂不可用，当前是否断力未确认') :
     kind === 'unconfirmed' ? t('当前是否断力未确认') :
