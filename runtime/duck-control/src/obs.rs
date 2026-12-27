@@ -99,6 +99,14 @@ impl Observation {
         &self.data
     }
 
+    pub fn from_array(data: [f32; OBS_LEN]) -> Self {
+        Self { data }
+    }
+
+    pub fn into_array(self) -> [f32; OBS_LEN] {
+        self.data
+    }
+
     /// An all-zero observation, for warming a session up before the control loop starts.
     ///
     /// Not a valid robot state — it is only ever fed to an inference whose output is

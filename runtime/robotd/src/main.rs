@@ -218,6 +218,10 @@ struct Args {
     #[arg(long)]
     no_policy: bool,
 
+    /// Enable the DoMi walking-only candidate with its verified policy directory.
+    #[arg(long, value_name = "POLICIES", conflicts_with = "no_policy")]
+    domi_walk: Option<PathBuf>,
+
     /// Report unhealthy. For exercising the updater's rollback path on a bench robot
     /// without having to break a real build.
     #[arg(long)]
@@ -422,6 +426,7 @@ impl RobotState {
 }
 
 struct RobotState {
+    domi_walk: Option<PathBuf>,
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
     ticks: AtomicU64,
@@ -529,6 +534,7 @@ struct RobotState {
 impl RobotState {
     fn new(params: &Params, force_unhealthy: bool, force_busy: bool) -> Self {
         Self {
+            domi_walk: None,
             started: Instant::now(),
             ticks: AtomicU64::new(0),
             missed: AtomicU64::new(0),
@@ -763,6 +769,29 @@ async fn main() -> ExitCode {
     if args.no_policy {
         params.policy.enabled = false;
     }
+    if let Some(path) = args.domi_walk.as_ref() {
+        if std::env::var("ROBOTD_CONTROL_PROFILE").as_deref() != Ok("xgoduck")
+            || params.control.hz != duck_control::domi_walk::CONTROL_HZ
+            || !params.control.strict_feedback || params.bus.k230d_half_duplex
+            || !params.safety.joint_limit_clamp || (!args.fake && params.bus.port != "/dev/ttyS1")
+            || args.command.is_some()
+        {
+            tracing::error!("DoMi walk requires the M2 xgoduck daemon profile, strict 50 Hz feedback and joint limits");
+            return ExitCode::FAILURE;
+        }
+        params.policy.enabled = true;
+        params.policy.mode = Mode::Walk;
+        params.policy.walk = Some(path.join("line-5879.onnx"));
+        params.policy.stand = Some(path.join("stand.onnx"));
+        params.policy.sitstand = Some("none".into());
+        params.policy.posture = Some("none".into());
+        params.policy.ground_pick = Some("none".into());
+        params.policy.kick_left = Some("none".into());
+        params.policy.kick_right = Some("none".into());
+        params.policy.roulade = Some("none".into());
+        params.safety.limp_fall = false;
+        params.chorale.accept = false;
+    }
 
     #[cfg(target_os = "linux")]
     if let Some(Command::K230dCheck { rounds, check_tx }) = args.command {
@@ -789,7 +818,9 @@ async fn main() -> ExitCode {
         return run_init(&params, duration);
     }
 
-    let state = Arc::new(RobotState::new(&params, args.unhealthy, args.busy));
+    let mut state = RobotState::new(&params, args.unhealthy, args.busy);
+    state.domi_walk = args.domi_walk.clone();
+    let state = Arc::new(state);
 
     if args.unhealthy {
         tracing::warn!("--unhealthy: will report unhealthy, so updates will roll back");
@@ -1319,6 +1350,20 @@ fn build_controller(
             head_lowpass: policy_cfg.head_lowpass,
             legs_lowpass: policy_cfg.legs_lowpass,
         };
+        if let Some(path) = &state.domi_walk {
+            return match duck_control::domi_walk::MotionDriver::load(path) {
+                Ok(driver) => {
+                    tracing::warn!(directory = %path.display(), line = "line-5879.onnx",
+                        robust = "robust-5500.onnx", stand = "stand.onnx", "DoMi walk policies loaded");
+                    Some(Controller::new_domi_walk(driver, tuning))
+                }
+                Err(error) => {
+                    tracing::error!(%error, "DoMi walk unavailable; holding the pose");
+                    state.policy_error.store(Some(Arc::new(error.to_string())));
+                    None
+                }
+            };
+        }
         let skills = SkillTuning {
             ground_pick_period: policy_cfg.ground_pick_period,
             ground_pick_action_scale: policy_cfg.ground_pick_action_scale,
@@ -1399,6 +1444,7 @@ async fn control_loop<T: RobotIo>(
     // M2 can require fresh feedback while retaining the kernel-driven SCS link.
     let deadline_guard = params.bus.k230d_half_duplex;
     let strict = deadline_guard || params.control.strict_feedback;
+    let domi_walk = state.domi_walk.is_some();
     let fault_scope = if deadline_guard { "k230d" } else { "m2" };
     if deadline_guard { let _ = thread_usage(); }
     let mut policy_cfg = params.policy.resolved();
@@ -1736,6 +1782,8 @@ async fn control_loop<T: RobotIo>(
                 Some(read_fault.unwrap_or_else(|| format!("{fault_scope}:feedback")))
             } else if !safety.imu_ready() || !safety.imu_fresh() {
                 Some(format!("{fault_scope}:imu"))
+            } else if domi_walk && safety.fallen() {
+                Some(format!("{fault_scope}:fall"))
             } else if !unattended && snapshot.twist_age > Duration::from_millis(500) {
                 Some(format!("{fault_scope}:command:{}", snapshot.twist_age.as_millis()))
             } else if deadline_guard && elapsed >= period {
@@ -2340,7 +2388,7 @@ async fn control_loop<T: RobotIo>(
 
         // A local park can run the posture model from an already powered fixed
         // hold. It never changes the enable intent or enters the arming path.
-        let parking = park_requested && bringup == Bringup::Ready && !low_battery.active()
+        let parking = !domi_walk && park_requested && bringup == Bringup::Ready && !low_battery.active()
             && !powered_off && shutdown_sit.is_none() && !in_limp_fall
             && (!unattended || !safety.fallen());
         let pad_took_over = || unattended
@@ -2664,8 +2712,11 @@ async fn control_loop<T: RobotIo>(
             }
         } else {
             web_park = web_park::SitTimer::default();
-            if unattended && bringup != Bringup::Limp && !low_battery.active() && !pad_took_over() {
-                state.torque_off_reason.store(Some(Arc::new(format!("{fault_scope}:link_lost"))));
+            if (unattended || (domi_walk && park_requested)) && bringup != Bringup::Limp
+                && !low_battery.active() && !pad_took_over()
+            {
+                let reason = if unattended { "link_lost" } else { "park" };
+                state.torque_off_reason.store(Some(Arc::new(format!("{fault_scope}:{reason}"))));
                 intents.request_relax();
             }
         }
@@ -3642,6 +3693,9 @@ fn dispatch(
             };
             let result = match target {
                 None => proto::IntentResult::refused("mode must be \"walk\" or \"roller\""),
+                Some(Mode::Roller) if state.domi_walk.is_some() => proto::IntentResult::refused(
+                    "DoMi candidate supports walking and balance only",
+                ),
                 Some(_) if state.policies.load().walk.is_none() => proto::IntentResult::refused(
                     "no policy on this robot, so there is nothing to switch between",
                 ),

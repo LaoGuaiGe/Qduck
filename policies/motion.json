@@ -1,0 +1,56 @@
+{
+  "files": {
+    "line-5879": "line-5879.onnx",
+    "robust-5500": "robust-5500.onnx",
+    "stand": "stand.onnx"
+  },
+  "sha256": {
+    "line-5879": "0ebe9d7cbb240b56d90411bd8ed695df860d4655e567e2f35f55557e4a8f4f49",
+    "robust-5500": "871032d260854d0eea68559f297937d9112be9c07f686eb17ec6e7c2f880c4ec",
+    "stand": "0d35e8c8d55e7119544a508a2d0f9c75ece397a6963a7cdead84299571827305"
+  },
+  "modes": {
+    "balance": {
+      "expert": "stand",
+      "scale": 1.0,
+      "heading": 2.1
+    },
+    "forward": {
+      "expert": "line-5879",
+      "scale": 1.0,
+      "heading": 4.5,
+      "stop_dwell_frames": 15,
+      "cross": 0.016
+    },
+    "backward": {
+      "expert": "robust-5500",
+      "scale": 1.0,
+      "heading": 2.1
+    },
+    "left": {
+      "expert": "line-5879",
+      "scale": 1.0,
+      "heading": 2.1
+    },
+    "right": {
+      "expert": "line-5879",
+      "scale": 1.0,
+      "heading": 2.1,
+      "cross": 0.025
+    },
+    "turn-left": {
+      "expert": "robust-5500",
+      "scale": 1.5,
+      "heading": 2.1
+    },
+    "turn-right": {
+      "expert": "robust-5500",
+      "scale": 1.75,
+      "heading": 2.1
+    }
+  },
+  "heading_reference": "integrated body-frame gyroscope with gravity tilt compensation, reset on a change of commanded direction",
+  "action_alpha": 0.55,
+  "control_hz": 50,
+  "correction_from": "only gyroscope, projected gravity and requested twist"
+}

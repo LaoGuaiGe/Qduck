@@ -6,6 +6,7 @@
 use duck_control::model::{DEFAULT_POSITION, JOINT_SIGN, NUM_JOINTS};
 use duck_control::obs::{ACTION_LEN, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError};
+use duck_control::domi_walk::{self, MotionDriver};
 
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
@@ -119,7 +120,8 @@ pub struct Controller {
     gestures: crate::speech::Gestures,
     xgo_command: (Command, f64),
     xgo_revision: Option<u64>,
-    policy: Policy,
+    policy: Option<Policy>,
+    domi_walk: Option<MotionDriver>,
     tuning: Tuning,
     skills: SkillTuning,
     /// Raw previous policy output, which the observation feeds back. Raw, not scaled: the
@@ -144,6 +146,14 @@ pub struct Controller {
 
 impl Controller {
     pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
+        Self::with_policy(Some(policy), None, tuning, skills)
+    }
+
+    pub fn new_domi_walk(policy: MotionDriver, tuning: Tuning) -> Self {
+        Self::with_policy(None, Some(policy), tuning, SkillTuning::default())
+    }
+
+    fn with_policy(policy: Option<Policy>, domi_walk: Option<MotionDriver>, tuning: Tuning, skills: SkillTuning) -> Self {
         Self {
             xgo: crate::xgo::Flow::default(),
             head_ground: Default::default(),
@@ -151,6 +161,7 @@ impl Controller {
             xgo_command: (Command::default(), 0.0),
             xgo_revision: None,
             policy,
+            domi_walk,
             tuning,
             skills,
             last_action: [0.0; ACTION_LEN],
@@ -171,10 +182,13 @@ impl Controller {
     pub fn reset(&mut self) {
         self.last_action = [0.0; ACTION_LEN];
         self.previous = None;
+        if let Some(driver) = self.domi_walk.as_mut() {
+            driver.reset([0.0; ACTION_LEN], None);
+        }
     }
 
     pub fn has_sitstand(&self) -> bool {
-        self.policy.has_sitstand()
+        self.policy.as_ref().is_some_and(Policy::has_sitstand)
     }
 
     pub fn reset_xgo(&mut self) {
@@ -200,7 +214,9 @@ impl Controller {
     pub fn xgo_recovering(&self) -> bool { self.xgo.phase != crate::xgo::Phase::Walk }
 
     pub fn can_low_battery_sit(&self, xgo_profile: bool) -> bool {
-        if xgo_profile { self.policy.has_posture() } else { self.policy.has_sitstand() }
+        self.policy.as_ref().is_some_and(|policy| {
+            if xgo_profile { policy.has_posture() } else { policy.has_sitstand() }
+        })
     }
 
     pub fn request_low_battery_sit(&mut self, xgo_profile: bool) {
@@ -221,7 +237,7 @@ impl Controller {
     }
 
     pub fn toggle_xgo_posture(&mut self) -> Result<&'static str, &'static str> {
-        if !self.policy.has_posture() { return Err("no commanded sit/stand policy loaded"); }
+        if !self.policy.as_ref().is_some_and(Policy::has_posture) { return Err("no commanded sit/stand policy loaded"); }
         self.xgo.toggle_posture()
     }
 
@@ -234,12 +250,12 @@ impl Controller {
     }
 
     pub fn start_xgo_pick(&mut self) -> Result<(), &'static str> {
-        if !self.policy.has_ground_pick() { return Err("no ground-pick policy loaded"); }
+        if !self.policy.as_ref().is_some_and(Policy::has_ground_pick) { return Err("no ground-pick policy loaded"); }
         self.xgo.start_pick()
     }
 
     pub fn start_xgo_roulade(&mut self, now: f64) -> Result<bool, &'static str> {
-        if !self.policy.has_roulade() { return Err("no roulade policy loaded"); }
+        if !self.policy.as_ref().is_some_and(Policy::has_roulade) { return Err("no roulade policy loaded"); }
         self.xgo.start_roulade(now)
     }
 
@@ -247,6 +263,19 @@ impl Controller {
     pub fn step_xgo(&mut self, sensors: &duck_control::Sensors,
                     now: f64, speech: Option<(crate::speech::Speech, u64, Option<crate::speech::GestureRequest>)>) -> Result<(Step, f64), PolicyError> {
         let (command,mouth)=self.xgo_command;
+        if let Some(driver) = self.domi_walk.as_mut() {
+            let twist = command.twist.map(|value| value as f32);
+            if !twist.iter().all(|value| value.is_finite()) {
+                return Err(PolicyError::Inference("invalid DoMi hardware request".into()));
+            }
+            let frame = driver.step(domi_walk::observe(sensors), domi_walk::bounded_request(twist))?;
+            let targets = domi_walk::targets(&frame.filtered);
+            let standing = frame.expert == "stand";
+            let label = if standing { "stand" } else { "xgo_walk" };
+            duck_control::io_trace::inference(Some(&frame.policy_observation), &frame.raw,
+                sensors, &targets, frame.expert, false);
+            return Ok((Step { targets, label, gain: self.tuning.gain, busy: !standing }, 0.0));
+        }
         let eligible = self.xgo.pick_phi.is_none() && !self.xgo.rolling() && self.xgo.posture_sit.is_none();
         let contact = self.head_ground.update(sensors.imu.gravity, &sensors.positions,
             &sensors.velocities, sensors.imu.gyro, self.previous.as_ref(), now, eligible);
@@ -273,7 +302,7 @@ impl Controller {
             let obs = Observation::build(&sensors.imu, &sensors.positions, &sensors.velocities,
                 &DEFAULT_POSITION, &self.last_action, &effective);
             trace_observation=Some(obs);
-            self.policy.infer(&obs, net)?
+            self.policy.as_mut().expect("legacy xgo step requires its policy").infer(&obs, net)?
         };
         self.last_action = action;
         let offsets = Observation::scatter_action(&action);
@@ -322,7 +351,7 @@ impl Controller {
     /// network existing and the move not already running — a pick can even preempt a kick's
     /// tail, and that stays as it was.
     pub fn start_ground_pick(&mut self) -> Result<(), &'static str> {
-        if !self.policy.has_ground_pick() {
+        if !self.policy.as_ref().is_some_and(Policy::has_ground_pick) {
             return Err("no ground-pick policy loaded");
         }
         if self.ground_pick.is_some() {
@@ -334,7 +363,7 @@ impl Controller {
 
     /// Start a kick window. Blocked while any scripted move runs, as the prototype blocks it.
     pub fn start_kick(&mut self, left: bool) -> Result<(), &'static str> {
-        if !self.policy.has_kick(left) {
+        if !self.policy.as_ref().is_some_and(|policy| policy.has_kick(left)) {
             return Err("no kick policy loaded for that leg");
         }
         if self.kick.is_some() || self.ground_pick.is_some() || self.roulade.is_some() {
@@ -355,7 +384,7 @@ impl Controller {
             self.roulade_chain = ROULADE_CHAIN_WINDOW;
             return Ok(false);
         }
-        if !self.policy.has_roulade() {
+        if !self.policy.as_ref().is_some_and(Policy::has_roulade) {
             return Err("no roulade policy loaded");
         }
         if self.ground_pick.is_some() {
@@ -371,7 +400,7 @@ impl Controller {
     pub fn sit_toggle(&mut self) -> Result<&'static str, &'static str> {
         match self.sit {
             Sit::Up => {
-                if !self.policy.has_sitstand() {
+                if !self.has_sitstand() {
                     return Err("no sitstand policy loaded");
                 }
                 self.sit = Sit::Sitting;
@@ -481,8 +510,9 @@ impl Controller {
                     if body_active {
                         c.twist = [0.0; 3];
                     }
-                    let standing = self.policy.will_stand(c.twist_magnitude())
-                        || (body_active && self.policy.has_standing());
+                    let policy = self.policy.as_ref().expect("legacy step requires its policy");
+                    let standing = policy.will_stand(c.twist_magnitude())
+                        || (body_active && policy.has_standing());
                     if standing {
                         (Net::Stand, c, "stand")
                     } else {
@@ -501,7 +531,8 @@ impl Controller {
             &effective,
         );
 
-        let action = self.policy.infer(&observation, net)?;
+        let policy = self.policy.as_mut().expect("legacy step requires its policy");
+        let action = policy.infer(&observation, net)?;
         self.last_action = action;
 
         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
@@ -510,7 +541,7 @@ impl Controller {
         // at standing gain in the prototype, so they do here too.
         let standing_tuned = matches!(net, Net::Stand)
             || (matches!(net, Net::KickLeft | Net::KickRight | Net::SitStand)
-                && self.policy.will_stand(effective.twist_magnitude()));
+                && policy.will_stand(effective.twist_magnitude()));
         let (scale, gain) = match net {
             Net::Roulade => (
                 self.skills.roulade_action_scale,

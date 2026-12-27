@@ -323,6 +323,14 @@ impl Policy {
         observation: &Observation,
         net: Net,
     ) -> Result<[f32; ACTION_LEN], PolicyError> {
+        self.infer_timed(observation, net).map(|(action, _)| action)
+    }
+
+    pub fn infer_timed(
+        &mut self,
+        observation: &Observation,
+        net: Net,
+    ) -> Result<([f32; ACTION_LEN], std::time::Duration), PolicyError> {
         let session = match net {
             Net::Walk => None,
             Net::Stand => self.stand.as_mut(),
@@ -337,7 +345,7 @@ impl Policy {
             Some(session) => session,
             None => &mut self.walk,
         };
-        run(session, Path::new("<loaded>"), observation)
+        run_timed(session, Path::new("<loaded>"), observation)
     }
 }
 
@@ -398,12 +406,23 @@ fn run(
     path: &Path,
     observation: &Observation,
 ) -> Result<[f32; ACTION_LEN], PolicyError> {
+    run_timed(session, path, observation).map(|(action, _)| action)
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn run_timed(
+    session: &mut Session,
+    path: &Path,
+    observation: &Observation,
+) -> Result<([f32; ACTION_LEN], std::time::Duration), PolicyError> {
     let input = Value::from_array(([1usize, OBS_LEN], observation.as_slice().to_vec()))
         .map_err(|e| PolicyError::Inference(format!("{}: building input: {e}", path.display())))?;
 
+    let started = std::time::Instant::now();
     let outputs = session
         .run(ort::inputs!["obs" => &input])
         .map_err(|e| PolicyError::Inference(format!("{}: {e}", path.display())))?;
+    let elapsed = started.elapsed();
 
     let value = outputs
         .values()
@@ -422,7 +441,7 @@ fn run(
     }
     let mut actions = [0.0f32; ACTION_LEN];
     actions.copy_from_slice(data);
-    Ok(actions)
+    Ok((actions, elapsed))
 }
 
 #[cfg(test)]
