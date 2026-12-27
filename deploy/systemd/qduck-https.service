@@ -1,0 +1,8 @@
+[Unit]
+Description=Prepare the QDuck device certificate
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+WorkingDirectory=/opt/robot/deploy
+ExecStart=/usr/bin/python3 -c "from factory_tls import ensure_certificate; ensure_certificate('/var/lib/easyduck/tls/m2.pem')"

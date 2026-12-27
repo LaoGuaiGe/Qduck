@@ -1,0 +1,38 @@
+/dts-v1/;
+/plugin/;
+
+// K230D Lushanpi Lite, official Linux v1.5 c18d3dcc.
+// Pin 8 / pin 10 only. Keep UART0, GPIO20 and the I2C buses untouched.
+// GPIO20 direction is managed separately. This overlay only enables UART1.
+/ {
+    fragment@0 {
+        target-path = "/soc/iomux@91105000";
+        __overlay__ {
+            duck_tx: duck-uart1-tx {
+                pins = "io3";
+                function = "alt3";
+                output-enable;
+            };
+            duck_rx: duck-uart1-rx {
+                pins = "io4";
+                function = "alt3";
+                input-enable;
+                output-disable;
+            };
+        };
+    };
+    fragment@1 {
+        target-path = "/soc/serial@91401000";
+        __overlay__ {
+            status = "okay";
+            pinctrl-names = "default";
+            pinctrl-0 = <&duck_tx &duck_rx>;
+        };
+    };
+    fragment@2 {
+        target-path = "/aliases";
+        __overlay__ {
+            serial1 = "/soc/serial@91401000";
+        };
+    };
+};

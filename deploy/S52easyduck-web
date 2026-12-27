@@ -1,0 +1,40 @@
+#!/bin/sh
+# Buildroot. Only the UI owns these three loopback listeners.
+pidfile=/run/easyduck-web.pid
+base=/opt/easyduck-k230d
+state=/etc/easyduck-k230d
+script=$base/deploy/k230d_web.py
+
+running() {
+    [ -s "$pidfile" ] || return 1
+    read -r pid < "$pidfile" || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$pid/cmdline" ] &&
+        tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fqx "$script"
+}
+
+start() {
+    running && return 0
+    [ -r "$state/robotd.toml" ] && [ -r "$script" ] || return 1
+    start-stop-daemon -S -b -m -p "$pidfile" -x /usr/bin/python3 -- -I -B "$script" --state "$state" || return 1
+    sleep 1
+    running
+}
+
+stop() {
+    running || return 0
+    kill -TERM "$pid" || return 1
+    for n in 1 2 3 4 5; do
+        sleep 1
+        running || return 0
+    done
+    return 1
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop && start ;;
+    status) running && echo "easyduck-web running ($pid)" ;;
+    *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 1 ;;
+esac

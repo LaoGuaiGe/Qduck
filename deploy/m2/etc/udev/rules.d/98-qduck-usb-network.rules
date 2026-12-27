@@ -1,0 +1,2 @@
+# The Rockchip gadget creates usb0 when its RNDIS function is bound.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="usb0", ENV{DEVTYPE}=="gadget", TAG+="systemd", ENV{SYSTEMD_WANTS}+="qduck-usb-network.service"

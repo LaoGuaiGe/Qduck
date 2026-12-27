@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover QDuck USB networking
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=2s
+[Install]
+WantedBy=timers.target

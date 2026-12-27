@@ -1,0 +1,6 @@
+[Unit]
+Description=Check QDuck USB network
+ConditionPathExists=/sys/class/net/usb0
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/robot/deploy/m2-usb-check.sh

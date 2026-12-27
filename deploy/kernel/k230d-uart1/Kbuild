@@ -1,0 +1,1 @@
+obj-m += easyduck_uart1.o

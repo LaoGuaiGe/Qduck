@@ -1,0 +1,6 @@
+[Unit]
+Description=Create EasyDuck service accounts
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-sysusers /usr/lib/sysusers.d/robot.conf /usr/lib/sysusers.d/padd.conf
