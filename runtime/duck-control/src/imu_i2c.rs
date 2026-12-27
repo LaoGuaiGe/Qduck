@@ -40,6 +40,35 @@ const FIFO_MODE_STREAM: u8 = 0x06;
 const FIFO_TAG_GAME: u8 = 0x13; // bits[7:3] of the tag byte
 const WHO_AM_I_EXPECT: u8 = 0x70;
 
+fn verify_identity(
+    m2_recovery_enabled: impl FnOnce() -> bool,
+    mut read: impl FnMut(u8) -> io::Result<u8>,
+    mut write: impl FnMut(u8, u8) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut who = read(REG_WHO_AM_I)?;
+    // At 0x0F the embedded page exposes FSM_INT2, normally 0x00.
+    if who == 0
+        && m2_recovery_enabled()
+        && read(REG_FUNC_CFG_ACCESS)? == FUNC_CFG_EMB_FUNC_REG_ACCESS
+    {
+        write(REG_FUNC_CFG_ACCESS, 0)?;
+        if read(REG_FUNC_CFG_ACCESS)? != 0 {
+            return Err(io::Error::other("IMU embedded register page did not clear"));
+        }
+        who = read(REG_WHO_AM_I)?;
+        if who == WHO_AM_I_EXPECT {
+            tracing::info!("M2 IMU restored user register page");
+        }
+    }
+    if who != WHO_AM_I_EXPECT {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("WHO_AM_I read {who:#04x}, expected {WHO_AM_I_EXPECT:#04x}"),
+        ));
+    }
+    Ok(())
+}
+
 /// ±500 dps gyro, i16 LE raw bytes → rad/s triple.
 fn gyro_rad(raw: &[u8]) -> [f64; 3] {
     [
@@ -117,14 +146,17 @@ impl Lsm6dsv16xI2c {
     }
 
     fn init(&mut self) -> io::Result<()> {
-        // Verify identity before configuring registers; never reset an unexpected device.
-        let who = self.r8(REG_WHO_AM_I)?;
-        if who != WHO_AM_I_EXPECT {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("WHO_AM_I read {who:#04x}, expected {WHO_AM_I_EXPECT:#04x}"),
-            ));
-        }
+        verify_identity(
+            || {
+                self.recover_io
+                    && matches!(
+                        std::fs::read("/proc/device-tree/model"),
+                        Ok(model) if model == b"Quectel PI M2 RK3576 Board\0"
+                    )
+            },
+            |register| self.r8(register),
+            |register, value| self.w8(register, value),
+        )?;
 
         // Block data update (read-side consistency) and auto-increment (multi-byte
         // reads).
@@ -288,6 +320,101 @@ fn capture_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, collections::VecDeque};
+
+    #[derive(Debug)]
+    enum IdentityIo {
+        Read(u8, io::Result<u8>),
+        Write(u8, u8, io::Result<()>),
+    }
+
+    fn verify_register_sequence(enabled: bool, expected: Vec<IdentityIo>) -> io::Result<()> {
+        let io = RefCell::new(VecDeque::from(expected));
+        let result = verify_identity(
+            || enabled,
+            |register| match io.borrow_mut().pop_front() {
+                Some(IdentityIo::Read(expected, value)) if register == expected => value,
+                other => panic!("unexpected read {register:#04x}; expected {other:?}"),
+            },
+            |register, value| match io.borrow_mut().pop_front() {
+                Some(IdentityIo::Write(expected, data, result))
+                    if register == expected && value == data => result,
+                other => panic!("unexpected write {register:#04x}={value:#04x}; expected {other:?}"),
+            },
+        );
+        assert!(io.borrow().is_empty(), "unused I/O: {:?}", io.borrow());
+        result
+    }
+
+    #[test]
+    fn m2_stuck_embedded_page_is_restored_during_identity_check() {
+        use IdentityIo::{Read, Write};
+        verify_register_sequence(
+            true,
+            vec![
+                Read(0x0f, Ok(0x00)),
+                Read(0x01, Ok(0x80)),
+                Write(0x01, 0x00, Ok(())),
+                Read(0x01, Ok(0x00)),
+                Read(0x0f, Ok(0x70)),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn identity_check_limits_recovery_to_exact_m2_signature() {
+        use IdentityIo::Read;
+        verify_register_sequence(true, vec![Read(0x0f, Ok(0x70))]).unwrap();
+        for (enabled, who) in [(true, 0xff), (false, 0x00)] {
+            let error = verify_register_sequence(enabled, vec![Read(0x0f, Ok(who))]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+        for selector in [0x00, 0x40, 0x81, 0xc0] {
+            let error = verify_register_sequence(
+                true,
+                vec![Read(0x0f, Ok(0x00)), Read(0x01, Ok(selector))],
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn m2_identity_check_stops_on_bus_error() {
+        use IdentityIo::{Read, Write};
+        let write_nack = vec![
+            Read(0x0f, Ok(0x00)),
+            Read(0x01, Ok(0x80)),
+            Write(0x01, 0x00, Err(io::Error::from_raw_os_error(6))),
+        ];
+        for sequence in [vec![Read(0x0f, Err(io::Error::from_raw_os_error(6)))], write_nack] {
+            assert_eq!(
+                verify_register_sequence(true, sequence).unwrap_err().raw_os_error(),
+                Some(6)
+            );
+        }
+    }
+
+    #[test]
+    fn m2_identity_check_requires_user_page_and_valid_identity() {
+        use IdentityIo::{Read, Write};
+        let prefix = || vec![
+            Read(0x0f, Ok(0x00)),
+            Read(0x01, Ok(0x80)),
+            Write(0x01, 0x00, Ok(())),
+        ];
+        let mut wrong_page = prefix();
+        wrong_page.push(Read(0x01, Ok(0x80)));
+        let error = verify_register_sequence(true, wrong_page).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+
+        let mut wrong_identity = prefix();
+        wrong_identity.extend([Read(0x01, Ok(0x00)), Read(0x0f, Ok(0x00))]);
+        let error = verify_register_sequence(true, wrong_identity).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn sflp_packet_norm_and_invalid_half() {
         assert_eq!(
